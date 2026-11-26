@@ -4,7 +4,7 @@
 # shellcheck disable=SC2016 # json_query/config_jq filters intentionally contain literal jq variables.
 # xray-manager: a self-contained Chinese terminal manager.
 # This script owns its wrapper, core, service, configuration and state.
-XR_MANAGER_VERSION="1.2.11"
+XR_MANAGER_VERSION="1.2.12"
 XR_ROOT_PREFIX="${XR_ROOT_PREFIX:-}"
 LIB_DIR="${XR_ROOT_PREFIX}/usr/local/lib/xray-manager"
 CORE_BIN="$LIB_DIR/xray"
@@ -2246,23 +2246,84 @@ except (ValueError, KeyError, TypeError, OSError, IndexError, subprocess.Subproc
 PY_XRAY_PQ
 }
 
+normalize_reality_target() {
+    local target=$1 host port=443 bracketed='^\[([^]]+)\](:([0-9]+))?$'
+    if [[ $target =~ $bracketed ]]; then
+        host=${BASH_REMATCH[1]}; port=${BASH_REMATCH[3]:-443}
+        [[ $host == *:* ]] || return 1
+    elif [[ $target == *:*:* ]]; then host=$target
+    elif [[ $target == *:* ]]; then host=${target%:*}; port=${target##*:}
+    elif [[ $target =~ ^[0-9]+$ ]]; then host=localhost; port=$target
+    else host=$target
+    fi
+    valid_host "$host" && valid_port "$port" || return 1
+    [[ $host != *:* ]] || host="[$host]"
+    printf '%s:%s\n' "$host" "$((10#$port))"
+}
+
 check_reality_pq_target() {
-    python3 - "$CORE_BIN" "$1" <<'PY_XRAY_PQ_TARGET'
-import re, subprocess, sys
-try:
-    result = subprocess.run([sys.argv[1], "tls", "ping", sys.argv[2]], capture_output=True, text=True, timeout=20, check=True)
-    valid = False
-    for block in result.stdout.split("-------------------"):
-        lengths = re.findall(r"Certificate chain's total length:\s*(\d+)", block)
-        if ("Pinging with SNI" in block and "Handshake succeeded" in block and "Handshake failure" not in block and
-            re.search(r"TLS Version:\s*TLS 1\.3", block) and
-            re.search(r"TLS Post-Quantum key exchange:\s*true \(X25519MLKEM768\)", block) and
-            lengths and int(lengths[0]) > 3500): valid = True
-    if not valid: raise ValueError()
-except (ValueError, OSError, subprocess.SubprocessError):
-    print("REALITY 后量子目标检测未通过：需要 TLS 1.3、X25519MLKEM768 和超过 3500 字节的证书链；未保存配置。", file=sys.stderr)
+    local target sni=${2:-}
+    target=$(normalize_reality_target "$1") || { fail "后量子检测需要 TCP Target（域名、IPv4 或 [IPv6]:端口）。"; return 1; }
+    if ! valid_host "$sni" || [[ $sni == *:* || $sni =~ ^[0-9.]+$ ]]; then
+        fail "后量子检测需要域名作为 SNI。"; return 1
+    fi
+    python3 - "$CORE_BIN" "$target" "$sni" <<'PY_XRAY_PQ_TARGET'
+import re
+import socket
+import subprocess
+import sys
+
+core, target, sni = sys.argv[1:]
+host, port = target.rsplit(":", 1)
+host = host.strip("[]")
+
+def fail(reason):
+    reason = "".join(ch if ch.isprintable() else " " for ch in reason)[:300]
+    print(f"[错误] REALITY 后量子检测失败（Target {target}，SNI {sni}）：{reason}；未保存配置。", file=sys.stderr)
     raise SystemExit(1)
-print("[信息] REALITY 目标的后量子密钥交换及证书链长度检测通过。")
+
+command = [core, "tls", "ping"]
+if host != sni:
+    try:
+        address = socket.getaddrinfo(host, int(port), type=socket.SOCK_STREAM)[0][4][0]
+    except socket.gaierror as error:
+        fail(f"无法解析 Target（{error.strerror}）")
+    command.extend(["-ip", address])
+try:
+    probe = subprocess.run([*command, f"{sni}:{port}"], capture_output=True,
+                           text=True, errors="replace", timeout=20)
+except subprocess.TimeoutExpired:
+    fail("连接或 TLS 握手超过 20 秒")
+except OSError as error:
+    fail(f"无法执行 Xray TLS 探测（{error.strerror}）")
+
+if probe.returncode:
+    detail = re.search(r"^(Failed to (?:dial tcp|resolve IP):[^\r\n]+)", probe.stdout + "\n" + probe.stderr, re.M)
+    fail(detail[1] if detail else f"Xray TLS 探测退出码 {probe.returncode}，请检查核心版本")
+
+block = next((part for part in probe.stdout.split("-------------------")
+              if re.search(r"^Pinging with SNI(?:\s|$)", part, re.M)), "")
+if not block:
+    fail("Xray 未返回带 SNI 的探测结果")
+error = re.search(r"^Handshake (?:failure|failed)\b[ :\t]*([^\r\n]*)", block, re.M)
+if error or not re.search(r"^Handshake succeeded\s*$", block, re.M):
+    fail(f"TLS 握手失败（{error[1]}）" if error and error[1] else "TLS 握手失败")
+version = re.search(r"^TLS Version:[ \t]*(\S[^\r\n]*)", block, re.M)
+if not version:
+    fail("Xray 未报告 TLS 版本")
+if version[1].strip() != "TLS 1.3":
+    fail(f"协商到 {version[1].strip()}，需要 TLS 1.3")
+exchange = re.search(r"^TLS Post-Quantum key exchange:[ \t]*(\S[^\r\n]*)", block, re.M)
+if not exchange:
+    fail("Xray 未报告后量子密钥交换结果")
+if exchange[1].strip() != "true (X25519MLKEM768)":
+    fail(f"未协商 X25519MLKEM768（{exchange[1].strip()}）")
+length = re.search(r"^Certificate chain's total length:[ \t]*(\d+)", block, re.M)
+if not length:
+    fail("Xray 未报告证书链长度")
+if int(length[1]) <= 3500:
+    fail(f"证书链仅 {length[1]} 字节，需要超过 3500 字节")
+print(f"[信息] REALITY 目标通过 TLS 1.3 和 X25519MLKEM768 检测，证书链 {length[1]} 字节。")
 PY_XRAY_PQ_TARGET
 }
 
@@ -2286,6 +2347,7 @@ password = sys.argv[11] if len(sys.argv) > 11 else ""
 obfs = sys.argv[12] if len(sys.argv) > 12 else ""
 decryption = sys.argv[13] if len(sys.argv) > 13 and sys.argv[13] else "none"
 mldsa_seed = sys.argv[14] if len(sys.argv) > 14 else ""
+reality_target = sys.argv[15] if len(sys.argv) > 15 and sys.argv[15] else f"{tls_name}:443"
 def key_material(value, length):
     if not re.fullmatch(r"[A-Za-z0-9_-]+", value): raise SystemExit(1)
     decoded = base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
@@ -2333,7 +2395,7 @@ def stream(network, security="none"):
         if not re.fullmatch(r"[A-Za-z0-9_-]{43}", private_key) or not re.fullmatch(r"(?:[0-9a-fA-F]{2}){0,8}", short_id): raise SystemExit(1)
         if not tls_name: raise SystemExit(1)
         value["realitySettings"] = {
-            "show": False, "target": f"{tls_name}:443", "xver": 0,
+            "show": False, "target": reality_target, "xver": 0,
             "serverNames": [tls_name], "privateKey": private_key, "shortIds": [short_id],
         }
         if mldsa_seed: value["realitySettings"]["mldsa65Seed"] = mldsa_seed
@@ -2864,7 +2926,7 @@ node_wizard_locked() (
     local certificate="" tls_key=""
     local obfs="" obfs_choice
     local mss="" current_mss=""
-    local decryption=none mldsa_seed="" old_mldsa="" pq_default=1 pq_target=""
+    local decryption=none mldsa_seed="" old_mldsa="" pq_default=1 reality_target="" old_target="" keep_target=false
     local old=${1:-} protocol="" tag port=443 credential="" extra="" private_key="" public_key="" sid="" tls_name="" cert="" key="" server="" pair work index=1 count=1 old_tls="" choice file
     require_core && safe_paths || exit 1
     work=$(mktemp -d "$STATE_DIR/node-wizard.XXXXXX") || exit 1; trap 'rm -rf -- "$work"' EXIT
@@ -2882,6 +2944,7 @@ node_wizard_locked() (
         private_key=$(jq -r '.streamSettings.realitySettings.privateKey // ""' "$work/original");sid=$(jq -r '.streamSettings.realitySettings.shortIds[0] // ""' "$work/original")
         decryption=$(jq -r '.settings.decryption // "none"' "$work/original")
         mldsa_seed=$(jq -r '.streamSettings.realitySettings.mldsa65Seed // ""' "$work/original");old_mldsa=$mldsa_seed
+        old_target=$(jq -r '.streamSettings.realitySettings | .target // .dest // ""' "$work/original") || exit 1
         if [[ -f $CLIENT_DIR/$old.json ]]; then
             server=$(jq -r '.server // ""' "$CLIENT_DIR/$old.json");public_key=$(jq -r '.public_key // ""' "$CLIENT_DIR/$old.json")
         fi
@@ -2934,8 +2997,16 @@ node_wizard_locked() (
     fi
     case "$protocol" in
         *reality*)
-            prompt tls_name "REALITY TLS 1.3 握手域名" "$tls_name" || exit 1
-            valid_host "$tls_name" || exit 1
+            prompt tls_name "REALITY SNI 握手域名" "$tls_name" || exit 1
+            valid_host "$tls_name" || { fail "REALITY SNI 无效。"; exit 1; }
+            reality_target=$old_target
+            if [[ -z $reality_target ]]; then reality_target=$(normalize_reality_target "$tls_name") || exit 1; fi
+            prompt reality_target "REALITY Target（连接地址，IPv6 端口写法为 [IPv6]:端口）" "$reality_target" || exit 1
+            if [[ -n $old_target && $reality_target == "$old_target" ]]; then
+                keep_target=true
+            else
+                reality_target=$(normalize_reality_target "$reality_target") || { fail "REALITY Target 地址或端口无效。"; exit 1; }
+            fi
             if [[ -n $private_key ]]; then
                 prompt choice "REALITY 密钥：1 保留，2 重新生成，0 取消" 1 || exit 1
                 case "$choice" in 1) pair=$(make_reality_pair "$private_key") || exit 1;; 2) pair=$(make_reality_pair) || exit 1;; 0) exit 0;; *) exit 1;; esac
@@ -2951,12 +3022,9 @@ node_wizard_locked() (
               2|3) if [[ -z $mldsa_seed || $choice == 3 ]]; then pair=$(pq_crypto mldsa65) || exit 1;mldsa_seed=$(jq -r .private <<<"$pair");fi;;
               *) exit 1;;
             esac
-            if [[ -n $mldsa_seed && ( $mldsa_seed != "$old_mldsa" || $tls_name != "$old_tls" ) ]]; then
-                pq_target="$tls_name:443"
-                if [[ -n $old && $tls_name == "$old_tls" ]]; then pq_target=$(jq -r '.streamSettings.realitySettings.target // .streamSettings.realitySettings.dest // ""' "$work/original");fi
-                [[ -n $pq_target ]] || pq_target="$tls_name:443"
+            if [[ -n $mldsa_seed && ( $mldsa_seed != "$old_mldsa" || $tls_name != "$old_tls" || $keep_target == false ) ]]; then
                 info "正在检测 REALITY 握手目标的后量子支持与证书链长度……"
-                check_reality_pq_target "$pq_target" || exit 1
+                check_reality_pq_target "$reality_target" "$tls_name" || exit 1
             fi
             ;;
         *-tls|trojan|hysteria)
@@ -2974,13 +3042,18 @@ node_wizard_locked() (
     [[ -n $server ]] || server=$(read_default_server) || exit 1
     prompt server "客户端服务器 IP/域名（- 清除独立地址）" "$server" || exit 1
     [[ $server != - ]] || server=""
-    generate_inbound "$protocol" "$tag" "$port" "$credential" "$extra" "$private_key" "$sid" "$tls_name" "$cert" "$key" "" "$obfs" "$decryption" "$mldsa_seed" >"$work/generated" || exit 1
+    generate_inbound "$protocol" "$tag" "$port" "$credential" "$extra" "$private_key" "$sid" "$tls_name" "$cert" "$key" "" "$obfs" "$decryption" "$mldsa_seed" "$reality_target" >"$work/generated" || exit 1
     if [[ -n $old ]]; then
         jq --slurpfile update "$work/generated" --argjson i "$((index-1))" '
           . as $old | (.settings.users // .settings.clients // null) as $users | . * $update[0] |
           .listen=$old.listen | if $users!=null then .settings.users=$users | .settings.users[$i]=($users[$i]*$update[0].settings.users[0]) | del(.settings.clients) else . end' "$work/original" >"$work/updated" || exit 1
-        if [[ $protocol == *reality* && $tls_name == "$old_tls" ]]; then
-            jq --slurpfile old "$work/original" 'if $old[0].streamSettings.realitySettings.target!=null then .streamSettings.realitySettings.target=$old[0].streamSettings.realitySettings.target else . end' "$work/updated" >"$work/retained" && mv "$work/retained" "$work/updated" || exit 1
+        if [[ $protocol == *reality* ]]; then
+            jq --slurpfile old "$work/original" --argjson keep "$keep_target" '
+              $old[0].streamSettings.realitySettings as $original |
+              .streamSettings.realitySettings |= (
+                .xver=($original.xver // 0) |
+                if $keep then del(.target,.dest) + ($original | with_entries(select(.key=="target" or .key=="dest")))
+                else del(.dest,.type) end)' "$work/updated" >"$work/retained" && mv "$work/retained" "$work/updated" || exit 1
         fi
         if [[ $protocol == hysteria && -z $obfs ]];then
             jq 'del(.streamSettings.finalmask.udp)' "$work/updated" >"$work/unmasked" && mv "$work/unmasked" "$work/updated" || exit 1

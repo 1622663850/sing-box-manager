@@ -136,6 +136,8 @@ WIZARD_DRIVER = r'''
 wizard_mode=${1:-off}
 wizard_selected=${2:-}
 wizard_mss=${3:-}
+wizard_sni=${4:-}
+wizard_target=${5:-}
 prompt() {
     local variable=$1 message=${2:-} default=${3:-} value
     value=$default
@@ -164,7 +166,8 @@ prompt() {
             [[ -n $wizard_selected ]] || value=18480
             ;;
         mss) value=$wizard_mss;;
-        tls_name) value=${default:-example.com};;
+        tls_name) value=${wizard_sni:-${default:-example.com}};;
+        reality_target) value=${wizard_target:-$default};;
         server) value=${default:-example.com};;
         choice)
             case "$message" in
@@ -193,7 +196,10 @@ prompt_secret() {
     printf -v "$variable" '%s' "$default"
 }
 confirm() { return 0; }
-check_reality_pq_target() { [[ $wizard_mode != target-fail ]]; }
+check_reality_pq_target() {
+    printf 'probe=%s|%s\n' "$1" "${2:-}"
+    [[ $wizard_mode != target-fail ]]
+}
 if [[ -n $wizard_selected ]]; then
     edit_wizard_locked "$wizard_selected"
 else
@@ -265,8 +271,9 @@ class XrayPostQuantumTest(fixture.XrayFixture):
     def pq(self, *args: str, check: bool = False) -> subprocess.CompletedProcess[str]:
         return self.shell('pq_crypto "$@"', *args, check=check)
 
-    def wizard(self, mode: str, selected: str = "", mss: str = "") -> subprocess.CompletedProcess[str]:
-        return self.shell(WIZARD_DRIVER, mode, selected, mss)
+    def wizard(self, mode: str, selected: str = "", mss: str = "", *,
+               sni: str = "", target: str = "") -> subprocess.CompletedProcess[str]:
+        return self.shell(WIZARD_DRIVER, mode, selected, mss, sni, target)
 
     def seed_reality(self, tag: str, *, with_pq: bool = True) -> tuple[dict, Path]:
         node = self.generate(
@@ -840,12 +847,37 @@ class XrayPostQuantumTest(fixture.XrayFixture):
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn(MLKEM_SEED, result.stdout + result.stderr)
 
+    def test_reality_wizard_uses_saved_target_and_separate_sni(self) -> None:
+        added = self.wizard("on", sni="example.com", target="127.0.0.1:8443")
+        self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
+        self.assertIn("probe=127.0.0.1:8443|example.com", added.stdout)
+        node = json.loads(self.config.read_text(encoding="utf-8"))["inbounds"][0]
+        reality = node["streamSettings"]["realitySettings"]
+        self.assertEqual(reality.pop("target"), "127.0.0.1:8443")
+        reality["dest"] = "127.0.0.1:8443"  # Older imported form.
+        self.write_config([node])
+
+        edited = self.wizard("retain", node["tag"], sni="other.example")
+        self.assertEqual(edited.returncode, 0, edited.stdout + edited.stderr)
+        self.assertIn("probe=127.0.0.1:8443|other.example", edited.stdout)
+        saved = json.loads(self.config.read_text(encoding="utf-8"))["inbounds"][0]
+        settings = saved["streamSettings"]["realitySettings"]
+        self.assertEqual(settings.get("target", settings.get("dest")), "127.0.0.1:8443")
+        self.assertEqual(settings["serverNames"], ["other.example"])
+
+        changed = self.wizard("retain", node["tag"], target="[::1]:9443")
+        self.assertEqual(changed.returncode, 0, changed.stdout + changed.stderr)
+        self.assertIn("probe=[::1]:9443|other.example", changed.stdout)
+        saved = json.loads(self.config.read_text(encoding="utf-8"))["inbounds"][0]
+        self.assertEqual(saved["streamSettings"]["realitySettings"]["target"], "[::1]:9443")
+
     def test_reality_pq_target_guard_requires_sni_handshake_and_full_pq_output(self) -> None:
         ping_core = r'''#!/usr/bin/env python3
+import json
 import os
 import sys
 
-if sys.argv[1:3] != ["tls", "ping"]:
+if sys.argv[1:] != json.loads(os.environ["XR_PQ_PING_ARGS"]):
     raise SystemExit(2)
 print(os.environ.get("XR_PQ_PING_OUTPUT", ""), end="")
 raise SystemExit(int(os.environ.get("XR_PQ_PING_RC", "0")))
@@ -861,9 +893,13 @@ raise SystemExit(int(os.environ.get("XR_PQ_PING_RC", "0")))
             "Certificate chain's total length: 3501\n"
         )
         self.env["XR_PQ_PING_RC"] = "0"
-        self.env["XR_PQ_PING_OUTPUT"] = complete
-        passed = self.shell('check_reality_pq_target "$1"', "example.com:443")
-        self.assertEqual(passed.returncode, 0, passed.stdout + passed.stderr)
+        without_sni = complete.replace("with SNI example.com", "without SNI").replace("3501", "1041")
+        self.env["XR_PQ_PING_OUTPUT"] = without_sni + "-------------------\n" + complete
+        for target, ip in (("127.0.0.1:8443", "127.0.0.1"), ("[::1]:8443", "::1")):
+            with self.subTest(target=target):
+                self.env["XR_PQ_PING_ARGS"] = json.dumps(["tls", "ping", "-ip", ip, "example.com:8443"])
+                passed = self.shell('check_reality_pq_target "$@"', target, "example.com")
+                self.assertEqual(passed.returncode, 0, passed.stdout + passed.stderr)
 
         failures = (
             complete.replace("3501", "3500"),
@@ -885,12 +921,14 @@ raise SystemExit(int(os.environ.get("XR_PQ_PING_RC", "0")))
             ),
             "Pinging with SNI example.com\nHandshake succeeded\n",
         )
-        for index, output in enumerate(failures):
+        reasons = ("3500 字节", "未协商 X25519MLKEM768", "协商到 TLS 1.2",
+                   "TLS 握手失败", "TLS 握手失败", "未报告 TLS 版本")
+        for index, (output, reason) in enumerate(zip(failures, reasons)):
             with self.subTest(case=index):
                 self.env["XR_PQ_PING_OUTPUT"] = output
-                result = self.shell('check_reality_pq_target "$1"', "example.com:443")
+                result = self.shell('check_reality_pq_target "$@"', "[::1]:8443", "example.com")
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertNotIn("example.com:443", result.stdout + result.stderr)
+                self.assertIn(reason, result.stderr)
                 self.assertNotIn(MLKEM_SEED, result.stdout + result.stderr)
                 self.assertNotIn(MLDSA_SEED, result.stdout + result.stderr)
 
