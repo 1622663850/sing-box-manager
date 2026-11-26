@@ -98,7 +98,7 @@ sudo xray xhttp-split my-xhttp -
 菜单 **8 添加入站 / 11 修改配置**：VLESS 模板支持开启、关闭或重新生成 VLESS Encryption 密钥（XHTTP + REALITY + Vision 必须开启）；REALITY 模板另有 ML-DSA-65 开关。除上述新模板外，新增默认关闭以兼容现有客户端，修改默认保留原开关和密钥。开启、关闭或换密钥影响整个入站的全部用户，须重新导入各用户连接信息；不会自动改变现有节点。
 
 - **VLESS Encryption**：官方核心 `mlkem768` 生成密钥，服务端 `decryption=mlkem768x25519plus.native.600s.<Seed>`，客户端从同一 Seed 派生 `encryption=mlkem768x25519plus.native.0rtt.<Client>`；支持 RAW、TLS、REALITY、WS、gRPC、XHTTP 叠加。
-- **REALITY ML-DSA-65**：官方核心 `mldsa65` 生成独立密钥，服务端 `mldsa65Seed`、客户端 `mldsa65Verify`。入站向导分别填写 SNI 和 Target，例如 SNI 填证书域名，Target 填 Lucky 的 `127.0.0.1:8443` 或 `[::1]:8443`。编辑时，Target 回车保留已有地址。启用后首次保存、换密钥或修改 SNI / Target 时，面板连接指定 Target 并用指定 SNI 检查 TLS 1.3、X25519MLKEM768 和超过 3500 字节的证书链。检测失败会显示原因并保留原配置。
+- **REALITY ML-DSA-65**：官方核心 `mldsa65` 生成独立密钥，服务端 `mldsa65Seed`、客户端 `mldsa65Verify`。入站向导只填写一次握手域名，SNI 使用该域名，默认 Target 为该域名的 `443` 端口。编辑时，默认 Target 随域名更新，既有自定义 Target 原样保留。启用后首次保存、换密钥或修改握手域名时，面板连接实际 Target 并发送配置的 SNI，检查 TLS 1.3、X25519MLKEM768 和超过 3500 字节的证书链。检测失败会显示原因并保留原配置。
 - 分享链接按官方标准保留完整 `encryption`、`pqv`、`pbk` 等客户端参数；导入分享链接和出站向导均支持对应字段。客户端 JSON / 链接不包含服务端 Seed 或私钥；服务端完整 JSON 和备份仍须保密。
 
 测试基线为 **Xray v26.10.31**。客户端核心及其导入界面必须同时支持对应功能；仅有新版核心不保证 GUI 导入器保留长参数，导入后需核对 `encryption` / `mldsa65Verify`，必要时使用原生 Xray outbound JSON。自动派生仅处理面板生成的单密钥格式，复杂 padding/多密钥导入请用原生 JSON 管理，不会降级成 `none`。0rtt 字段表示尝试票据复用，回环测试不宣称已验证 0-RTT 性能。

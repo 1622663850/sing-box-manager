@@ -4,7 +4,7 @@
 # shellcheck disable=SC2016 # json_query/config_jq filters intentionally contain literal jq variables.
 # xray-manager: a self-contained Chinese terminal manager.
 # This script owns its wrapper, core, service, configuration and state.
-XR_MANAGER_VERSION="1.2.12"
+XR_MANAGER_VERSION="1.2.13"
 XR_ROOT_PREFIX="${XR_ROOT_PREFIX:-}"
 LIB_DIR="${XR_ROOT_PREFIX}/usr/local/lib/xray-manager"
 CORE_BIN="$LIB_DIR/xray"
@@ -2997,15 +2997,13 @@ node_wizard_locked() (
     fi
     case "$protocol" in
         *reality*)
-            prompt tls_name "REALITY SNI 握手域名" "$tls_name" || exit 1
+            prompt tls_name "REALITY 握手域名（SNI，默认 Target 使用此域名的 443 端口）" "$tls_name" || exit 1
             valid_host "$tls_name" || { fail "REALITY SNI 无效。"; exit 1; }
-            reality_target=$old_target
-            if [[ -z $reality_target ]]; then reality_target=$(normalize_reality_target "$tls_name") || exit 1; fi
-            prompt reality_target "REALITY Target（连接地址，IPv6 端口写法为 [IPv6]:端口）" "$reality_target" || exit 1
-            if [[ -n $old_target && $reality_target == "$old_target" ]]; then
+            if [[ -n $old_target && ( $tls_name == "$old_tls" || $old_target != "$old_tls:443" ) ]]; then
+                reality_target=$old_target
                 keep_target=true
             else
-                reality_target=$(normalize_reality_target "$reality_target") || { fail "REALITY Target 地址或端口无效。"; exit 1; }
+                reality_target=$(normalize_reality_target "$tls_name") || exit 1
             fi
             if [[ -n $private_key ]]; then
                 prompt choice "REALITY 密钥：1 保留，2 重新生成，0 取消" 1 || exit 1
