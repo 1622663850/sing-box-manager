@@ -22,6 +22,7 @@ ACME_MENU_DIR="${XR_ROOT_PREFIX}/root/acme-script"
 ACME_MENU_SCRIPT="$ACME_MENU_DIR/acme_cf_token_menu_v1.sh"
 BBR_SYSCTL_DIR="${XR_ROOT_PREFIX}/etc/sysctl.d"
 BBR_SYSCTL_FILE="$BBR_SYSCTL_DIR/99-xray-manager-bbr.conf"
+BBR_OFF_FILE="$BBR_SYSCTL_DIR/zzzz-xray-manager-bbr-off.conf"
 BBR_RESTORE_FILE="$STATE_DIR/bbr-active"
 SCRIPT_FILE="${BASH_SOURCE[0]}"
 
@@ -1585,8 +1586,178 @@ configure_bbr_locked() (
     info "如需已有入站监听采用新算法，可自行选择 5.重新启动；重启会短暂中断现有节点连接。"
 )
 
-enable_bbr_locked() { configure_bbr_locked enable; }
+bbr_off_content() {
+    printf '# Managed by xray-manager: system TCP BBR off\nnet.ipv4.tcp_congestion_control=%s\n' "$1"
+}
+
+bbr_off_owned() {
+    [[ -f $BBR_OFF_FILE && ! -L $BBR_OFF_FILE ]] &&
+        { cmp -s "$BBR_OFF_FILE" <(bbr_off_content cubic) || cmp -s "$BBR_OFF_FILE" <(bbr_off_content reno); }
+}
+
+# Keep legacy procps loads consistent with sysctl.d without changing the original assignments.
+bbr_off_global_content() {
+    python3 - "$@" <<'PY_BBR_OFF'
+from pathlib import Path
+import re
+import sys
+
+source, action, algorithm = sys.argv[1:]
+marker = b"\n# Managed by xray-manager: system TCP BBR off\n"
+key = b"net.ipv4.tcp_congestion_control"
+original = Path(source).read_bytes()
+block = re.compile(re.escape(marker + key) + rb"=(?:cubic|reno)\n")
+content, removed = block.subn(b"", original)
+if original.count(marker) != removed or removed > 1:
+    sys.exit("[错误] /etc/sysctl.conf 中的 BBR 关闭记录已变更，请先核对。")
+last = None
+for line in content.splitlines():
+    name, separator, value = line.strip().partition(b"=")
+    name = name.strip()
+    if name.startswith(b"-"):
+        name = name[1:]
+    if separator and name.replace(b"/", b".") == key:
+        last = value.strip()
+if action == "off" and last is not None and last != algorithm.encode():
+    content += marker + key + b"=" + algorithm.encode() + b"\n"
+sys.stdout.buffer.write(content)
+PY_BBR_OFF
+}
+
+bbr_off_replace_global() {
+    local source=$1 target=$2 temporary
+    temporary=$(mktemp "$target.xray-bbr.XXXXXX") || return 1
+    if cp --preserve=all -- "$target" "$temporary" && cat "$source" >"$temporary" &&
+       mv -fT -- "$temporary" "$target"; then
+        return 0
+    fi
+    rm -f -- "$temporary"
+    return 1
+}
+
+configure_bbr_switch_locked() (
+    umask 077
+    local action=$1 global="$XR_ROOT_PREFIX/etc/sysctl.conf" key=net.ipv4.tcp_congestion_control
+    local owned=0 work old_cc="" algorithm="" available change_global=0
+    local wrote_file=0 wrote_global=0 wrote_runtime=0 complete=0 off_mode=644
+    case "$action" in off|enable|remove) ;; *) exit 1 ;; esac
+    safe_paths || exit 1
+    [[ ! -L $BBR_SYSCTL_DIR && ( ! -e $BBR_SYSCTL_DIR || -d $BBR_SYSCTL_DIR ) ]] || exit 1
+    if bbr_off_owned; then
+        owned=1
+    elif [[ $action == off && ( -e $BBR_OFF_FILE || -L $BBR_OFF_FILE ) ]]; then
+        fail "关闭 BBR 配置文件已存在且不属于面板：$BBR_OFF_FILE。"; exit 1
+    fi
+    if [[ $action != off && $owned -eq 0 ]] &&
+       ! grep -Fxq '# Managed by xray-manager: system TCP BBR off' "$global" 2>/dev/null; then
+        if [[ $action == enable ]]; then configure_bbr_locked enable; exit $?; fi
+        exit 0
+    fi
+    if [[ $action == off ]]; then
+        old_cc=$(sysctl -n "$key") && available=$(sysctl -n net.ipv4.tcp_available_congestion_control) || exit 1
+        [[ $old_cc =~ ^[[:alnum:]_-]+$ ]] || exit 1
+        if [[ " $available " =~ [[:space:]]cubic[[:space:]] ]]; then algorithm=cubic
+        elif [[ " $available " =~ [[:space:]]reno[[:space:]] ]]; then algorithm=reno
+        else fail "当前内核没有 CUBIC 或 Reno，已取消关闭 BBR。"; exit 1; fi
+    fi
+
+    work=$(mktemp -d "$STATE_DIR/bbr-switch.XXXXXX") || exit 1
+    # shellcheck disable=SC2317,SC2329 # Called by the EXIT trap.
+    rollback_bbr_switch() {
+        local result=$? restored=1
+        trap - EXIT INT TERM
+        if [[ $complete -eq 0 ]]; then
+            if [[ $wrote_runtime -eq 1 && $(sysctl -n "$key" 2>/dev/null) != "$old_cc" ]]; then
+                sysctl -w "$key=$old_cc" >/dev/null 2>&1 &&
+                    [[ $(sysctl -n "$key" 2>/dev/null) == "$old_cc" ]] || restored=0
+            fi
+            if [[ $wrote_global -eq 1 ]]; then
+                [[ ! -L $global ]] && cmp -s "$work/global.after" "$global" &&
+                    bbr_off_replace_global "$work/global.before" "$global" || restored=0
+            fi
+            if [[ $wrote_file -eq 1 ]]; then
+                if [[ -L $BBR_OFF_FILE ]] ||
+                   { [[ $action == off ]] && ! cmp -s "$work/off.after" "$BBR_OFF_FILE"; } ||
+                   { [[ $action != off && -e $BBR_OFF_FILE ]]; }; then
+                    restored=0
+                elif [[ $owned -eq 1 ]]; then
+                    atomic_copy "$work/off.before" "$BBR_OFF_FILE" "$off_mode" || restored=0
+                else
+                    rm -f -- "$BBR_OFF_FILE" || restored=0
+                fi
+            fi
+        fi
+        if [[ $restored -eq 1 ]]; then rm -rf -- "$work"
+        else warn "只能恢复部分 BBR 设置，已保留原配置副本：$work"; result=1; fi
+        exit "$result"
+    }
+    trap rollback_bbr_switch EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if [[ $owned -eq 1 ]]; then
+        off_mode=$(stat -c '%a' "$BBR_OFF_FILE") && cp -- "$BBR_OFF_FILE" "$work/off.before" || exit 1
+    fi
+    if [[ -f $global ]]; then
+        cp -- "$global" "$work/global.before" &&
+            bbr_off_global_content "$work/global.before" "$action" "$algorithm" >"$work/global.after" || exit 1
+        if ! cmp -s "$work/global.before" "$work/global.after"; then
+            [[ ! -L $global ]] || { fail "需要修改的 sysctl.conf 是符号链接，请先核对：$global。"; exit 1; }
+            change_global=1
+        fi
+    fi
+    if [[ $action == off ]]; then
+        info "将整机 TCP 默认拥塞算法设为 $algorithm，并写入 $BBR_OFF_FILE。已有连接可能沿用原算法。"
+        [[ $change_global -eq 0 ]] || info "将同步添加可撤销的设置到 $global，保留原有内容。"
+        confirm "确认关闭系统 TCP BBR？" || exit 0
+        [[ $(sysctl -n "$key") == "$old_cc" ]] || { fail "运行值在确认期间变更，请重试。"; exit 1; }
+    elif [[ $action == enable ]]; then
+        confirm "确认撤销关闭设置并开启系统 TCP BBR？" || exit 0
+    fi
+    if [[ $change_global -eq 1 ]] && { [[ -L $global ]] || ! cmp -s "$work/global.before" "$global"; }; then
+        fail "sysctl.conf 在确认期间变更，请重试。"; exit 1
+    fi
+    if [[ $owned -eq 1 ]]; then
+        [[ ! -L $BBR_OFF_FILE ]] && cmp -s "$work/off.before" "$BBR_OFF_FILE" || exit 1
+    elif [[ $action == off ]]; then
+        [[ ! -e $BBR_OFF_FILE && ! -L $BBR_OFF_FILE ]] || exit 1
+    fi
+
+    if [[ $action == off ]]; then
+        bbr_off_content "$algorithm" >"$work/off.after" || exit 1
+        [[ -d $BBR_SYSCTL_DIR ]] || install -d -m 755 "$BBR_SYSCTL_DIR" || exit 1
+        atomic_copy "$work/off.after" "$BBR_OFF_FILE" 644 || exit 1
+        wrote_file=1
+    elif [[ $owned -eq 1 ]]; then
+        rm -f -- "$BBR_OFF_FILE" || exit 1
+        wrote_file=1
+    fi
+    if [[ $change_global -eq 1 ]]; then
+        bbr_off_replace_global "$work/global.after" "$global" || exit 1
+        wrote_global=1
+    fi
+    if [[ $action == off ]]; then
+        check_sysctl_persistence "$XR_ROOT_PREFIX" "$BBR_OFF_FILE" "$key=$algorithm" || exit 1
+        wrote_runtime=1
+        if ! sysctl -w "$key=$algorithm" >/dev/null || [[ $(sysctl -n "$key") != "$algorithm" ]]; then
+            fail "无法应用或读回 TCP 拥塞算法。"; exit 1
+        fi
+        info "已关闭系统 TCP BBR，当前默认算法为 $algorithm，重启后继续生效。"
+    elif [[ $action == enable ]]; then
+        # shellcheck disable=SC2317,SC2329 # The switch was confirmed above.
+        confirm() { return 0; }
+        configure_bbr_locked enable || exit 1
+    fi
+    complete=1
+)
+
+enable_bbr_locked() { configure_bbr_switch_locked enable; }
 disable_bbr_locked() { configure_bbr_locked disable; }
+
+turn_off_bbr() {
+    [[ $# -eq 0 ]] || { fail "用法：xray bbr-off"; return 1; }
+    have sysctl || { fail "缺少 sysctl，请重新运行 setup 安装依赖。"; return 1; }
+    with_lock configure_bbr_switch_locked off
+}
 
 enable_bbr() {
     [[ $# -eq 0 ]] || { fail "用法：xray bbr"; return 1; }
@@ -1996,6 +2167,7 @@ PY_XRAY_PURGE_BBR
 
 purge_bbr_settings() (
     local record="$STATE_DIR/purge-bbr-restored.json" backup="" state="" temporary=""
+    configure_bbr_switch_locked remove || return 1
     if [[ -f $record && ! -e $BBR_RESTORE_FILE ]]; then
         if state=$(purge_bbr_state check); then
             if [[ $state == match ]]; then info "此前已恢复原 BBR 持久化状态，本次保留该原状态。"
@@ -3690,9 +3862,9 @@ management_menu(){
 bbr_menu(){
     local choice
     while true; do
-        printf '\nTCP 调优与 BBR（系统 TCP 为整机共享）\n  1. 开启系统 TCP BBR\n  2. 恢复本脚本开启前的 TCP 设置\n  3. 查看 TCP 状态\n  4. 为 Hy2 显式启用 QUIC BBR\n  5. 恢复 Hy2 QUIC 开启前设置\n  6. 查看 Hy2 QUIC 状态\n  7. 整机 TCP 调优（MTU / 缓冲区）\n  0. 返回\n'
+        printf '\nTCP 调优与 BBR（系统 TCP 为整机共享）\n  1. 开启系统 TCP BBR\n  2. 恢复本脚本开启前的 TCP 设置\n  3. 查看 TCP 状态\n  4. 为 Hy2 显式启用 QUIC BBR\n  5. 恢复 Hy2 QUIC 开启前设置\n  6. 查看 Hy2 QUIC 状态\n  7. 整机 TCP 调优（MTU / 缓冲区）\n  8. 关闭系统 TCP BBR\n  0. 返回\n'
         prompt choice "请选择网络操作" 0 || return
-        case "$choice" in 0) return 0;; 1) enable_bbr;; 2) disable_bbr;; 3) show_bbr_status;;4) with_lock quic_bbr_change_locked enable;;5) with_lock quic_bbr_change_locked disable;;6)show_quic_bbr_status;;7) tcp_tuning_menu "$XR_ROOT_PREFIX"; continue;; *) warn "无效选项。";; esac || true
+        case "$choice" in 0) return 0;; 1) enable_bbr;; 2) disable_bbr;; 3) show_bbr_status;;4) with_lock quic_bbr_change_locked enable;;5) with_lock quic_bbr_change_locked disable;;6)show_quic_bbr_status;;7) tcp_tuning_menu "$XR_ROOT_PREFIX"; continue;;8) turn_off_bbr;; *) warn "无效选项。";; esac || true
         prompt choice "按回车返回网络设置" "" || return
     done
 }
@@ -4452,6 +4624,7 @@ Xray 中文终端管理面板
   xray outbound-delete TAG                 删除未引用出站
   xray ip-preference [ipv6|ipv4|status]     freedom 地址解析优先级
   xray bbr | bbr-disable | bbr-status       系统 TCP BBR（内核为整机共享）
+  xray bbr-off                             关闭系统 TCP BBR，并保存关闭设置
   xray quic-bbr [TAG] | quic-bbr-disable [TAG] | quic-bbr-status
                                             Hy2 显式 BBR 及开启前设置恢复
   xray acme                               安装/打开独立 ACME 项目菜单
@@ -4485,7 +4658,7 @@ main(){
     (( BASH_VERSINFO[0]>=4 )) || { fail "需要 Bash 4+。";return 1; }
     local command=${1:-menu};[[ $# -eq 0 ]] || shift
     case "$command" in help|-h|--help)usage;return;;core|bin)core_passthrough "$@";return;;
-      menu|setup|install|update|update-panel|uninstall|start|restart|stop|enable|disable-autostart|disable|status|log|logs|add|edit|delete|add-file|import|info|validate|format-config|client|xhttp-split|users|user-add|user-delete|server|backup|backups|restore|export|diagnose|outbounds|outbound-add|outbound-bind|user-outbound-bind|outbound-delete|ip-preference|bbr|bbr-disable|bbr-status|quic-bbr|quic-bbr-disable|quic-bbr-status|acme|remove-panel);;
+      menu|setup|install|update|update-panel|uninstall|start|restart|stop|enable|disable-autostart|disable|status|log|logs|add|edit|delete|add-file|import|info|validate|format-config|client|xhttp-split|users|user-add|user-delete|server|backup|backups|restore|export|diagnose|outbounds|outbound-add|outbound-bind|user-outbound-bind|outbound-delete|ip-preference|bbr|bbr-disable|bbr-off|bbr-status|quic-bbr|quic-bbr-disable|quic-bbr-status|acme|remove-panel);;
       *)core_passthrough "$command" "$@";return;;esac
     require_root && require_systemd && safe_paths || return
     if ! is_managed;then case "$command" in menu|setup|install) ;;*)fail "请先 sudo bash xray-manager.sh setup 安装独立面板。";return 1;;esac;fi
@@ -4505,7 +4678,7 @@ main(){
       server)with_lock set_default_server "$@";;backup)with_lock create_backup;;backups)list_backups;;restore)[[ $# -eq 1 ]] && with_lock restore_backup "$1";;
       export)[[ $# -eq 2 ]] && with_lock exports "$1" "$2";;diagnose)diagnose;;
       outbounds)outbounds_menu;;outbound-add)[[ $# -eq 1 ]] && with_lock add_outbounds_file_locked "$1";;outbound-bind)[[ $# -eq 2 ]] && with_lock bind_outbound_locked "$1" "$2";;user-outbound-bind)[[ $# -eq 3 ]] && with_lock bind_user_outbound_locked "$1" "$2" "$3";;outbound-delete)[[ $# -eq 1 ]] && with_lock delete_outbound_locked "$1";;
-      ip-preference)[[ $# -le 1 ]] && set_outbound_preference "$@";;quic-bbr)with_lock quic_bbr_change_locked enable "$@";;quic-bbr-disable)with_lock quic_bbr_change_locked disable "$@";;quic-bbr-status)show_quic_bbr_status;;bbr)enable_bbr "$@";;bbr-disable)disable_bbr "$@";;bbr-status)show_bbr_status "$@";;acme)open_acme_menu "$@";;
+      ip-preference)[[ $# -le 1 ]] && set_outbound_preference "$@";;quic-bbr)with_lock quic_bbr_change_locked enable "$@";;quic-bbr-disable)with_lock quic_bbr_change_locked disable "$@";;quic-bbr-status)show_quic_bbr_status;;bbr)enable_bbr "$@";;bbr-disable)disable_bbr "$@";;bbr-off)turn_off_bbr "$@";;bbr-status)show_bbr_status "$@";;acme)open_acme_menu "$@";;
       remove-panel)[[ ! -e $CORE_BIN ]] && confirm "删除独立 Xray 菜单入口？" && rm -f -- "$WRAPPER";;
     esac
 }

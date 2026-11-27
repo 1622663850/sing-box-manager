@@ -472,6 +472,60 @@ update_panel_locked
         self.assertEqual(after_state["default_qdisc"], before_state["default_qdisc"])
         self.assertFalse((self.root / "etc/sysctl.d/99-xray-manager-bbr.conf").exists())
 
+    def test_system_bbr_off_overrides_conflicts_and_enable_removes_the_override(self) -> None:
+        self._install_bbr_stubs()
+        sysctl_dir = self.root / "etc/sysctl.d"
+        sysctl_dir.mkdir(parents=True, exist_ok=True)
+        external = sysctl_dir / "99-sing-box-manager-bbr.conf"
+        legacy = self.root / "etc/sysctl.conf"
+        off = sysctl_dir / "zzzz-xray-manager-bbr-off.conf"
+        original = b"# existing settings\nnet.ipv4.tcp_congestion_control = bbr\nnet.ipv4.ip_forward = 0"
+        legacy.write_bytes(original)
+        legacy.chmod(0o640)
+        (sysctl_dir / "99-sysctl.conf").symlink_to(legacy)
+        external.write_bytes(b"net.ipv4.tcp_congestion_control=bbr\n")
+        self.shell("sysctl -w net.ipv4.tcp_congestion_control=bbr", check=True)
+
+        self.shell("confirm() { return 1; }; turn_off_bbr", check=True)
+        self.assertFalse(off.exists())
+        self.assertEqual(legacy.read_bytes(), original)
+        self.shell("confirm() { return 0; }; turn_off_bbr", check=True)
+        state = json.loads((self.root / "bbr-state.json").read_text())
+        self.assertEqual(state["tcp_congestion_control"], "cubic")
+        self.assertEqual(state["default_qdisc"], "fq_codel")
+        self.assertEqual(state["net.ipv4.tcp_mtu_probing"], "0")
+        self.assertIn(b"net.ipv4.tcp_congestion_control=cubic\n", off.read_bytes())
+        self.assertTrue(legacy.read_bytes().startswith(original))
+        self.assertTrue(legacy.read_bytes().endswith(b"net.ipv4.tcp_congestion_control=cubic\n"))
+        self.assertEqual(legacy.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(external.read_bytes(), b"net.ipv4.tcp_congestion_control=bbr\n")
+        off_legacy = legacy.read_bytes()
+        self.shell("confirm() { return 0; }; turn_off_bbr", check=True)
+        self.assertEqual(legacy.read_bytes(), off_legacy)
+
+        self.shell("confirm() { return 0; }; enable_bbr", check=True)
+        self.assertFalse(off.exists())
+        self.assertEqual(legacy.read_bytes(), original)
+        self.assertEqual(self.shell("sysctl -n net.ipv4.tcp_congestion_control", check=True).stdout.strip(), "bbr")
+
+    def test_system_bbr_off_write_failure_restores_both_config_files(self) -> None:
+        self._install_bbr_stubs()
+        sysctl_dir = self.root / "etc/sysctl.d"
+        sysctl_dir.mkdir(parents=True, exist_ok=True)
+        legacy = self.root / "etc/sysctl.conf"
+        original = b"net.ipv4.tcp_congestion_control=bbr\n"
+        legacy.write_bytes(original)
+        state_path = self.root / "bbr-state.json"
+        state = json.loads(state_path.read_text())
+        state.update(tcp_congestion_control="bbr", fail_write_once=True)
+        fixture.dump(state_path, state)
+
+        result = self.shell("confirm() { return 0; }; turn_off_bbr")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(state_path.read_text())["tcp_congestion_control"], "bbr")
+        self.assertEqual(legacy.read_bytes(), original)
+        self.assertFalse((sysctl_dir / "zzzz-xray-manager-bbr-off.conf").exists())
+
     def test_acme_menu_valid_download_installs_and_bad_content_is_rejected(self) -> None:
         candidate = (
             b"#!/usr/bin/env bash\n"

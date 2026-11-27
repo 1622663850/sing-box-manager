@@ -417,7 +417,7 @@ add_outbound_wizard_locked'''
             ("menu", "Xray 管理面板"),
             ("show_config", "查看 Xray 配置"),
             ("management_menu", "备份、恢复、导出和诊断"),
-            ("bbr_menu", "BBR 设置"),
+            ("bbr_menu", "TCP 调优与 BBR"),
             ("autostart_menu", "开机自启"),
             ("logs_menu", "查看 Xray 日志"),
             ("uninstall_menu", "卸载 Xray"),
