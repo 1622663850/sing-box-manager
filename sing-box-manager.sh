@@ -3477,7 +3477,13 @@ PY_BBR_PERSISTENCE
 }
 
 check_bbr_persistence() {
-    check_sysctl_persistence "$SB_ROOT_PREFIX" "$BBR_SYSCTL_FILE" net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr
+    local external=${1:-}
+    if [[ -n $external ]]; then
+        check_sysctl_persistence "$SB_ROOT_PREFIX" "$BBR_SYSCTL_FILE" net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr &&
+            check_sysctl_persistence "$SB_ROOT_PREFIX" "$external" net.ipv4.tcp_mtu_probing=1
+    else
+        check_sysctl_persistence "$SB_ROOT_PREFIX" "$BBR_SYSCTL_FILE" net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr net.ipv4.tcp_mtu_probing=1
+    fi
 }
 
 # Keep the shared TCP tuning block identical in the two standalone panels.
@@ -3695,9 +3701,37 @@ tcp_tuning_menu() {
     done
 }
 
+bbr_sysctl_content() {
+    printf '# Managed by sing-box-manager: TCP BBR\nnet.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\n'
+    if [[ -n ${1:-} ]]; then
+        printf '# TCP MTU 自动探测\n# MTU probing before BBR: %s\nnet.ipv4.tcp_mtu_probing=1\n' "$1"
+    fi
+}
+
+bbr_previous_mtu() {
+    if grep -Fxq 'net.ipv4.tcp_mtu_probing=1' "$1"; then
+        sed -nE 's/^# MTU probing before BBR: ([012])$/\1/p' "$1"
+    fi
+}
+
 bbr_owned_config() {
-    [[ -f $1 && ! -L $1 && $(head -n 1 "$1") == '# Managed by sing-box-manager: TCP BBR' ]] &&
-        ! grep -Ev '^[[:space:]]*($|[#;]|-?net[./](core[./]default_qdisc|ipv4[./]tcp_congestion_control)[[:space:]]*=)' "$1" >/dev/null
+    [[ -f $1 && ! -L $1 && $(head -n 1 "$1") == '# Managed by sing-box-manager: TCP BBR' ]] || return 1
+    if ! grep -Ev '^[[:space:]]*($|[#;]|-?net[./](core[./]default_qdisc|ipv4[./]tcp_congestion_control)[[:space:]]*=)' "$1" >/dev/null; then
+        return 0
+    fi
+    local previous
+    previous=$(bbr_previous_mtu "$1") || return 1
+    [[ $previous =~ ^[012]$ ]] && cmp -s "$1" <(bbr_sysctl_content "$previous")
+}
+
+bbr_external_mtu_file() {
+    local file
+    for file in "$BBR_SYSCTL_DIR/99-box-panels-tcp.conf" "$BBR_SYSCTL_DIR/99-xray-manager-bbr.conf"; do
+        if [[ -f $file ]] && grep -Eq '^[[:space:]]*net[.]ipv4[.]tcp_mtu_probing[[:space:]]*=[[:space:]]*1[[:space:]]*$' "$file"; then
+            printf '%s\n' "$file"
+            return 0
+        fi
+    done
 }
 
 bbr_restore_backup() {
@@ -3733,6 +3767,7 @@ configure_bbr_locked() (
     local old_cc old_qdisc available work backup="" had_file=0 old_mode=644 transaction=0
     local action=${1:-enable} target_cc=bbr target_qdisc=fq target_file=1 target_mode=644
     local restore_backup="" had_restore=0
+    local old_mtu="" target_mtu="" previous_mtu="" recorded_mtu="" external_mtu=""
     [[ $action == enable || $action == disable ]] || exit 1
     safe_paths || exit 1
     [[ ! -L $BBR_SYSCTL_DIR && ! -L $BBR_SYSCTL_FILE &&
@@ -3754,6 +3789,7 @@ configure_bbr_locked() (
             fail "BBR 文件不属于本项目或含有其他设置，不会覆盖，请先核对。"; exit 1;
         }
         old_mode=$(stat -c '%a' "$BBR_SYSCTL_FILE") || exit 1
+        recorded_mtu=$(bbr_previous_mtu "$BBR_SYSCTL_FILE") || exit 1
     fi
     if [[ -f $BBR_RESTORE_FILE ]]; then
         had_restore=1
@@ -3761,8 +3797,24 @@ configure_bbr_locked() (
     fi
     if [[ $action == disable ]]; then
         [[ $had_restore -eq 1 ]] || { bbr_restore_backup >/dev/null; exit 1; }
+        if [[ -n $recorded_mtu ]]; then
+            previous_mtu=$recorded_mtu
+            old_mtu=$(sysctl -n net.ipv4.tcp_mtu_probing) || exit 1
+            external_mtu=$(bbr_external_mtu_file) || exit 1
+            [[ -n $external_mtu ]] || target_mtu=$recorded_mtu
+        fi
     else
-        check_bbr_persistence || exit 1
+        old_mtu=$(sysctl -n net.ipv4.tcp_mtu_probing) || exit 1
+        [[ $old_mtu =~ ^[012]$ ]] || { fail "内核 MTU 探测值无效，已取消 BBR 设置。"; exit 1; }
+        external_mtu=$(bbr_external_mtu_file) || exit 1
+        if [[ -z $external_mtu || -n $recorded_mtu ]]; then
+            target_mtu=1
+            previous_mtu=$old_mtu
+            if [[ $had_restore -eq 1 && -n $recorded_mtu ]]; then previous_mtu=$recorded_mtu; fi
+        else
+            [[ $old_mtu == 1 ]] || { fail "已有持久化 MTU 探测设置与运行值不一致，请先检查。"; exit 1; }
+        fi
+        check_bbr_persistence "$external_mtu" || exit 1
     fi
     work=$(mktemp -d "$STATE_DIR/bbr-enable.XXXXXX") || exit 1
     # shellcheck disable=SC2317,SC2329 # Invoked by EXIT/INT/TERM traps below.
@@ -3775,6 +3827,9 @@ configure_bbr_locked() (
             fi
             if [[ $(sysctl -n net.core.default_qdisc 2>/dev/null) != "$old_qdisc" ]]; then
                 sysctl -w "net.core.default_qdisc=$old_qdisc" >/dev/null 2>&1 || true
+            fi
+            if [[ -n $target_mtu && $(sysctl -n net.ipv4.tcp_mtu_probing 2>/dev/null) != "$old_mtu" ]]; then
+                sysctl -w "net.ipv4.tcp_mtu_probing=$old_mtu" >/dev/null 2>&1 || true
             fi
             if [[ $had_file -eq 1 ]]; then
                 if ! cmp -s "$backup/sysctl.conf" "$BBR_SYSCTL_FILE" ||
@@ -3794,6 +3849,7 @@ configure_bbr_locked() (
             fi
             [[ $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null) == "$old_cc" &&
                $(sysctl -n net.core.default_qdisc 2>/dev/null) == "$old_qdisc" ]] || restored=0
+            [[ -z $target_mtu || $(sysctl -n net.ipv4.tcp_mtu_probing 2>/dev/null) == "$old_mtu" ]] || restored=0
             if [[ $restored -eq 1 ]]; then warn "BBR 设置未完成，已恢复原参数及配置文件。"
             else warn "BBR 自动恢复未完全成功，请核对备份：$backup"; fi
             result=1
@@ -3804,7 +3860,7 @@ configure_bbr_locked() (
     trap rollback_bbr EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    printf '# Managed by sing-box-manager: TCP BBR\nnet.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\n' >"$work/sysctl.conf"
+    bbr_sysctl_content "$previous_mtu" >"$work/sysctl.conf" || exit 1
     [[ $had_file -eq 0 ]] || install -m 600 "$BBR_SYSCTL_FILE" "$work/original.conf" || exit 1
     if [[ $had_restore -eq 1 ]]; then
         install -m 600 "$BBR_RESTORE_FILE" "$work/active-before" &&
@@ -3818,7 +3874,8 @@ configure_bbr_locked() (
             target_qdisc=$(jq -r '.default_qdisc' "$work/restore-runtime.json") &&
             target_mode=$(jq -r '.config_mode' "$work/restore-runtime.json") || exit 1
         [[ $(jq -r '.config_existed' "$work/restore-runtime.json") == true ]] || target_file=0
-        if [[ $old_cc != bbr || $old_qdisc != fq ]] || ! cmp -s "$work/sysctl.conf" "$BBR_SYSCTL_FILE"; then
+        if [[ $old_cc != bbr || $old_qdisc != fq || ( -n $target_mtu && $old_mtu != 1 ) ]] ||
+           ! cmp -s "$work/sysctl.conf" "$BBR_SYSCTL_FILE"; then
             fail "当前参数或本面板 BBR 配置已被其他操作修改，拒绝覆盖；请先核对。"; exit 1
         fi
         [[ $target_file -eq 0 ]] || cp "$work/restore.conf" "$work/sysctl.conf" || exit 1
@@ -3828,6 +3885,8 @@ configure_bbr_locked() (
            ( ! -e $BBR_SYSCTL_DIR || -d $BBR_SYSCTL_DIR ) ]] || return 1
         [[ $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null) == "$old_cc" &&
            $(sysctl -n net.core.default_qdisc 2>/dev/null) == "$old_qdisc" ]] || return 1
+        [[ -z $old_mtu || $(sysctl -n net.ipv4.tcp_mtu_probing 2>/dev/null) == "$old_mtu" ]] || return 1
+        [[ -z $old_mtu || $(bbr_external_mtu_file) == "$external_mtu" ]] || return 1
         if [[ $had_file -eq 1 ]]; then
             [[ -f $BBR_SYSCTL_FILE ]] && cmp -s "$work/original.conf" "$BBR_SYSCTL_FILE" &&
                 [[ $(stat -c '%a' "$BBR_SYSCTL_FILE" 2>/dev/null) == "$old_mode" ]] || return 1
@@ -3845,9 +3904,10 @@ configure_bbr_locked() (
         else
             [[ ! -e $BBR_RESTORE_FILE ]] || return 1
         fi
-        [[ $action == disable ]] || check_bbr_persistence
+        [[ $action == disable ]] || check_bbr_persistence "$external_mtu"
     }
-    if [[ $action == enable && $old_cc == bbr && $old_qdisc == fq ]] && cmp -s "$work/sysctl.conf" "$BBR_SYSCTL_FILE"; then
+    if [[ $action == enable && $old_cc == bbr && $old_qdisc == fq && $old_mtu == 1 ]] &&
+       cmp -s "$work/sysctl.conf" "$BBR_SYSCTL_FILE"; then
         info "TCP BBR 已启用，持久化配置也已就绪，无需修改。"; exit 0
     fi
     if [[ $action == disable ]]; then
@@ -3856,7 +3916,10 @@ configure_bbr_locked() (
         [[ $target_cc != bbr ]] || warn "开启前已经使用 bbr，恢复后仍为 bbr；本次撤销的是本面板的设置。"
     else
         info "将设置整台 VPS 的 TCP 默认拥塞控制为 bbr，默认队列规则为 fq，并写入 $BBR_SYSCTL_FILE。"
+        if [[ -n $target_mtu ]]; then info "同时启用 TCP MTU 黑洞探测（tcp_mtu_probing=1）。"
+        else info "TCP MTU 黑洞探测已由 $external_mtu 启用。"; fi
     fi
+    if [[ $action == disable && -n $target_mtu ]]; then info "同时恢复 MTU 探测值为 $target_mtu。"; fi
     info "只影响 TCP；Hy2/TUIC 的 UDP/QUIC 拥塞控制不受此设置直接控制。"
     info "已有连接和监听可能沿用旧算法；本操作不重启服务、不重建现有网卡队列。"
     if [[ $action == disable ]]; then
@@ -3884,6 +3947,9 @@ configure_bbr_locked() (
     transaction=1
     sysctl -w "net.core.default_qdisc=$target_qdisc" >/dev/null || exit 1
     sysctl -w "net.ipv4.tcp_congestion_control=$target_cc" >/dev/null || exit 1
+    if [[ -n $target_mtu && $old_mtu != "$target_mtu" ]]; then
+        sysctl -w "net.ipv4.tcp_mtu_probing=$target_mtu" >/dev/null || exit 1
+    fi
     if [[ $target_file -eq 1 ]]; then
         [[ -d $BBR_SYSCTL_DIR ]] || install -d -m 755 "$BBR_SYSCTL_DIR" || exit 1
         atomic_copy "$work/sysctl.conf" "$BBR_SYSCTL_FILE" "$target_mode" || exit 1
@@ -3895,6 +3961,7 @@ configure_bbr_locked() (
     fi
     [[ $(sysctl -n net.ipv4.tcp_congestion_control) == "$target_cc" &&
        $(sysctl -n net.core.default_qdisc) == "$target_qdisc" ]] || { fail "内核参数读回校验失败。"; exit 1; }
+    [[ -z $target_mtu || $(sysctl -n net.ipv4.tcp_mtu_probing) == "$target_mtu" ]] || { fail "MTU 探测值读回校验失败。"; exit 1; }
     if [[ $action == disable ]]; then
         rm -f -- "$BBR_RESTORE_FILE" || exit 1
         [[ ! -e $BBR_RESTORE_FILE ]] || exit 1

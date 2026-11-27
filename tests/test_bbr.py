@@ -45,6 +45,7 @@ class BbrTest(unittest.TestCase):
         fixture.dump(self.bbr_state, {
             "tcp_congestion_control": "cubic",
             "default_qdisc": "fq_codel",
+            "net.ipv4.tcp_mtu_probing": "0",
             "available": "reno cubic bbr",
             "fail_write_once": False,
             "fail_cc_once": False,
@@ -79,7 +80,7 @@ class BbrTest(unittest.TestCase):
             "    return key\n"
             "if '-n' in args:\n"
             "    key = args[args.index('-n') + 1]\n"
-            "    print(state.get(kind(key), ''))\n"
+            "    print(state.get(kind(key), '0' if key == 'net.ipv4.tcp_mtu_probing' else ''))\n"
             "    raise SystemExit(0)\n"
             "if '-w' in args:\n"
             "    assignments = [item for item in args if '=' in item]\n"
@@ -123,12 +124,15 @@ class BbrTest(unittest.TestCase):
             fixture.dump(self.bbr_state, state)
         return state
 
-    def _desired_conf(self) -> bytes:
-        return (
+    def _desired_conf(self, previous_mtu="0") -> bytes:
+        base = (
             b"# Managed by sing-box-manager: TCP BBR\n"
             b"net.core.default_qdisc=fq\n"
             b"net.ipv4.tcp_congestion_control=bbr\n"
         )
+        if previous_mtu is None:
+            return base
+        return base + f"# TCP MTU 自动探测\n# MTU probing before BBR: {previous_mtu}\nnet.ipv4.tcp_mtu_probing=1\n".encode()
 
     def _snapshot_protected(self) -> dict[str, object]:
         values: dict[str, object] = {}
@@ -143,7 +147,8 @@ class BbrTest(unittest.TestCase):
         values["service"] = self.mock_state.read_bytes()
         values["systemctl"] = self.system_log.read_bytes() if self.system_log.exists() else None
         state = json.loads(self.bbr_state.read_text(encoding="utf-8"))
-        values["sysctl-state"] = tuple(state.get(key) for key in ("tcp_congestion_control", "default_qdisc", "available"))
+        values["sysctl-state"] = tuple(state.get(key) for key in (
+            "tcp_congestion_control", "default_qdisc", "available", "net.ipv4.tcp_mtu_probing"))
         values["bbr-file"] = (
             self.bbr_file.read_bytes(), self.bbr_file.stat().st_mode & 0o777
         ) if self.bbr_file.exists() else None
@@ -165,6 +170,7 @@ class BbrTest(unittest.TestCase):
         state = self._bbr_state()
         self.assertEqual(state["tcp_congestion_control"], "bbr")
         self.assertEqual(state["default_qdisc"], "fq")
+        self.assertEqual(state["net.ipv4.tcp_mtu_probing"], "1")
         self.assertEqual(self.bbr_file.read_bytes(), self._desired_conf())
         self.assertEqual(self.bbr_file.stat().st_mode & 0o777, 0o644)
         backups = sorted((self.state_dir / "backups").glob("bbr-*/runtime.json"))
@@ -377,8 +383,8 @@ confirm() { return 0; }; disable_bbr_locked
         self.assertFalse(self.modprobe_log.exists() and self.modprobe_log.read_text(encoding="utf-8").strip())
 
     def test_same_runtime_and_persistent_file_is_noop_without_confirmation_or_backup(self) -> None:
-        self._bbr_state(tcp_congestion_control="bbr", default_qdisc="fq")
-        self.bbr_file.write_bytes(self._desired_conf())
+        self._bbr_state(tcp_congestion_control="bbr", default_qdisc="fq", **{"net.ipv4.tcp_mtu_probing": "1"})
+        self.bbr_file.write_bytes(self._desired_conf("1"))
         self.bbr_file.chmod(0o644)
         before_mtime = self.bbr_file.stat().st_mtime_ns
         result = self.shell('confirm() { printf CONFIRM; return 1; }; enable_bbr_locked')
@@ -386,6 +392,34 @@ confirm() { return 0; }; disable_bbr_locked
         self.assertNotIn("CONFIRM", result.stdout)
         self.assertEqual(self.bbr_file.stat().st_mtime_ns, before_mtime)
         self.assertEqual(list((self.state_dir / "backups").glob("bbr-*")), [])
+
+    def test_reenable_legacy_bbr_captures_current_mtu_and_preserves_original_bbr_backup(self) -> None:
+        reference = self._enable_for_restore()
+        self.bbr_file.write_bytes(self._desired_conf(None))
+        mtu = "net.ipv4.tcp_mtu_probing"
+        self._bbr_state(**{mtu: "2"})
+        enabled = self.shell('confirm() { return 0; }; enable_bbr_locked')
+        self.assertEqual(enabled.returncode, 0, enabled.stdout + enabled.stderr)
+        self.assertEqual(self.restore_file.read_bytes(), reference)
+        self.assertEqual(self.bbr_file.read_bytes(), self._desired_conf("2"))
+        self.assertEqual(self._bbr_state()[mtu], "1")
+        disabled = self.shell('confirm() { return 0; }; disable_bbr_locked')
+        self.assertEqual(disabled.returncode, 0, disabled.stdout + disabled.stderr)
+        self.assertEqual(self._bbr_state()[mtu], "2")
+        self.assertEqual(self._bbr_state()["tcp_congestion_control"], "cubic")
+
+    def test_bbr_uses_existing_tcp_tuning_without_claiming_probe(self) -> None:
+        mtu = "net.ipv4.tcp_mtu_probing"
+        profile = self.bbr_dir / "99-box-panels-tcp.conf"
+        profile.write_text(f"{mtu} = 1\n")
+        self._bbr_state(**{mtu: "1"})
+        reference = self._enable_for_restore()
+        self.assertTrue(reference)
+        self.assertEqual(self.bbr_file.read_bytes(), self._desired_conf(None))
+        disabled = self.shell('confirm() { return 0; }; disable_bbr_locked')
+        self.assertEqual(disabled.returncode, 0, disabled.stdout + disabled.stderr)
+        self.assertEqual(self._bbr_state()[mtu], "1")
+        self.assertEqual(profile.read_text(), f"{mtu} = 1\n")
 
     def test_runtime_write_failure_and_no_effect_are_rolled_back(self) -> None:
         for flag in ("fail_write_once", "fail_cc_once", "no_effect_once"):

@@ -159,6 +159,7 @@ download_https() {
         fixture.dump(state, {
             "tcp_congestion_control": "cubic",
             "default_qdisc": "fq_codel",
+            "net.ipv4.tcp_mtu_probing": "0",
             "available": "reno cubic bbr",
             "fail_write_once": False,
             "modprobe_fail": False,
@@ -169,7 +170,7 @@ download_https() {
             "import json, os, pathlib, sys\n"
             "p=pathlib.Path(os.environ['XR_BBR_STATE']); s=json.loads(p.read_text()); a=sys.argv[1:]\n"
             "def k(x):\n"
-            "  return 'tcp_congestion_control' if x.endswith('tcp_congestion_control') else 'default_qdisc' if x.endswith('default_qdisc') else 'available'\n"
+            "  return {'net.ipv4.tcp_congestion_control':'tcp_congestion_control','net.core.default_qdisc':'default_qdisc','net.ipv4.tcp_available_congestion_control':'available'}.get(x,x)\n"
             "if '-n' in a: print(s.get(k(a[a.index('-n')+1]), '')); raise SystemExit(0)\n"
             "if '-w' in a:\n"
             "  if s.get('fail_write_once'): s['fail_write_once']=False; p.write_text(json.dumps(s)); raise SystemExit(1)\n"
@@ -417,14 +418,17 @@ update_panel_locked
         state = json.loads((self.root / "bbr-state.json").read_text(encoding="utf-8"))
         self.assertEqual(state["tcp_congestion_control"], "bbr")
         self.assertEqual(state["default_qdisc"], "fq")
+        self.assertEqual(state["net.ipv4.tcp_mtu_probing"], "1")
         bbr_file = self.root / "etc/sysctl.d/99-xray-manager-bbr.conf"
         self.assertTrue(bbr_file.is_file())
+        self.assertIn("net.ipv4.tcp_mtu_probing=1", bbr_file.read_text())
         baseline_archives = list(self.backups_dir.glob("bbr-*"))
         self.assertEqual(len(baseline_archives), 1)
         result = self.shell("confirm() { return 0; }; disable_bbr_locked", check=True)
         restored = json.loads((self.root / "bbr-state.json").read_text(encoding="utf-8"))
         self.assertEqual(restored["tcp_congestion_control"], "cubic")
         self.assertEqual(restored["default_qdisc"], "fq_codel")
+        self.assertEqual(restored["net.ipv4.tcp_mtu_probing"], "0")
         self.assertFalse(bbr_file.exists())
         self.assertEqual(list(self.backups_dir.glob("bbr-*")), baseline_archives)
 
