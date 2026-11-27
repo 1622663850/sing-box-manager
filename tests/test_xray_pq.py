@@ -165,7 +165,7 @@ prompt() {
         port)
             [[ -n $wizard_selected ]] || value=18480
             ;;
-        mss) value=$wizard_mss;;
+        mss) printf '%s\n' "$message"; value=$wizard_mss;;
         tls_name) value=${wizard_sni:-${default:-example.com}};;
         reality_target) value=${wizard_target:-$default};;
         server) value=${default:-example.com};;
@@ -606,8 +606,20 @@ class XrayPostQuantumTest(fixture.XrayFixture):
         self.assertNotIn("unknown-encryption", result.stdout + result.stderr)
 
     def test_wizard_add_defaults_to_pq_off_without_core_pq_calls(self) -> None:
+        ip = self.bin / "ip"
+        ip.write_text(r'''#!/usr/bin/env bash
+case "$*" in
+    "-j -4 route show default") echo '[{"dev":"eth1","metric":200},{"dev":"eth0","metric":100}]';;
+    "-j -6 route show default") echo '[{"dev":"eth0","metrics":[{"advmss":1220}]}]';;
+    "-j link show dev eth0") echo '[{"mtu":9000}]';;
+    *) exit 1;;
+esac
+''', encoding="utf-8")
+        ip.chmod(0o755)
         result = self.wizard("off")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("IPv4 8960，IPv6 1220", result.stdout)
+        self.assertIn("当前 系统默认，回车保留当前", result.stdout)
         node = json.loads(self.shell('config_jq .inbounds[0]', check=True).stdout)
         self.assertEqual(node["tag"], "pq-add-off")
         self.assertEqual(node["settings"]["decryption"], "none")
@@ -764,10 +776,13 @@ class XrayPostQuantumTest(fixture.XrayFixture):
                 self.assertIn("TCP MSS 必须", result.stderr)
                 self.assert_unchanged(before, metadata, metadata_before)
 
-        for entered, expected in (("1200", {"tcpKeepAliveIdle": 90, "tcpMaxSeg": 1200}),
-                                  ("", {"tcpKeepAliveIdle": 90})):
+        configured = {"tcpKeepAliveIdle": 90, "tcpMaxSeg": 1200}
+        for entered, expected in (("1200", configured), ("", configured),
+                                  ("0", {"tcpKeepAliveIdle": 90}), ("", {"tcpKeepAliveIdle": 90})):
             result = self.wizard("retain", "mss-edit", entered)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            current = original["streamSettings"]["sockopt"].get("tcpMaxSeg", "系统默认")
+            self.assertIn(f"当前 {current}，回车保留当前", result.stdout)
             original["streamSettings"]["sockopt"] = expected
             saved = json.loads(self.config.read_text(encoding="utf-8"))["inbounds"][0]
             self.assertEqual(saved, original)

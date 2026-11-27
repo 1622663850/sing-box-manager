@@ -136,6 +136,8 @@ IPv6 优先使用 `freedom.streamSettings.sockopt.domainStrategy=UseIPv6v4`，IP
 
 系统 TCP BBR 对整台 VPS 的两个核心共享：本脚本只备份和管理自己的持久化文件；存在其他管理方式的 BBR 持久配置时拒绝冲突恢复。菜单 15 还可为 Hy2 显式设置 `finalmask.quicParams.congestion=bbr`、`bbrProfile=standard`，并在独立元数据记录开启前字段。恢复保留缺失/null 与其他 UDP 混淆参数；未指定时核心仍可能默认使用 BBR，不猜测改成 Reno。Hy2 也支持 Salamander：原生字段为 `streamSettings.finalmask.udp`，分享链接保留混淆密码。
 
+**15 → 7. 整机 TCP 调优** 可查看 BBR、队列和 TCP 状态，开启 MTU 黑洞探测，并按需提高 TCP 自动收发缓冲上限。缓冲区输入 `0` 保持现有值，输入 `1` 至 `32` 表示 MiB。保存前会显示具体改动，两套面板使用同一份调优及恢复记录。若要撤销，请在任一面板的 TCP 调优子菜单选择恢复。调优思路参考 [tcp-dashboard](https://github.com/666shen/tcp-dashboard)。
+
 ## JSONC、备份与安全边界
 
 面板 **v1.1.5** 起取消操作自动归档：节点、用户、出站、路由、导入、格式化、IP 优先级及核心/面板更新不再累计历史备份。事务仅保留临时回滚文件，成功或恢复成功后清理；恢复失败时保留临时文件并报告位置。手动 `xray backup` 和菜单 13 的备份/恢复保留。TCP BBR 仅保留启用前恢复基线；已有历史备份不会自动删除。

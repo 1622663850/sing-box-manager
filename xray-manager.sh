@@ -4,7 +4,7 @@
 # shellcheck disable=SC2016 # json_query/config_jq filters intentionally contain literal jq variables.
 # xray-manager: a self-contained Chinese terminal manager.
 # This script owns its wrapper, core, service, configuration and state.
-XR_MANAGER_VERSION="1.2.12"
+XR_MANAGER_VERSION="1.2.14"
 XR_ROOT_PREFIX="${XR_ROOT_PREFIX:-}"
 LIB_DIR="${XR_ROOT_PREFIX}/usr/local/lib/xray-manager"
 CORE_BIN="$LIB_DIR/xray"
@@ -1022,15 +1022,15 @@ show_bbr_status() {
         "$(uname -r)" "$cc" "$qdisc" "$available"
 }
 
-check_bbr_persistence() {
+check_sysctl_persistence() {
     # Simulate sysctl.d precedence with our future file inserted; never edit foreign files.
-    python3 - "$XR_ROOT_PREFIX" "$BBR_SYSCTL_FILE" <<'PY_BBR_PERSISTENCE'
+    python3 - "$@" <<'PY_BBR_PERSISTENCE'
 from pathlib import Path
 import re
 import sys
 
 prefix, target = sys.argv[1], Path(sys.argv[2])
-desired = {"net.core.default_qdisc": "fq", "net.ipv4.tcp_congestion_control": "bbr"}
+desired = dict(value.split("=", 1) for value in sys.argv[3:])
 paths = {key.replace(".", "/"): key for key in desired}
 chosen, effective = {}, {}
 try:
@@ -1050,7 +1050,7 @@ try:
             if slash < 0 or (dot >= 0 and dot < slash):
                 key = key.translate(str.maketrans({".": "/", "/": "."}))
             if key in paths:
-                effective[paths[key]] = (value, path)
+                effective[paths[key]] = (" ".join(value.split()), path)
     for name in sorted(chosen):
         path = chosen[name]
         if path is None:
@@ -1067,9 +1067,228 @@ try:
         print("[错误] 后续 sysctl 配置可能覆盖 " + key + "：" + str(path) + "；请先核对冲突。", file=sys.stderr)
     sys.exit(1 if conflicts else 0)
 except (OSError, UnicodeError):
-    print("[错误] 无法完整读取现有 sysctl 配置，已取消 BBR 设置。", file=sys.stderr)
+    print("[错误] 无法完整读取现有 sysctl 配置，已取消本次设置。", file=sys.stderr)
     sys.exit(1)
 PY_BBR_PERSISTENCE
+}
+
+check_bbr_persistence() {
+    check_sysctl_persistence "$XR_ROOT_PREFIX" "$BBR_SYSCTL_FILE" net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr
+}
+
+# Keep the shared TCP tuning block identical in the two standalone panels.
+tcp_tuning_engine() {
+    python3 - "$@" <<'PY_TCP_TUNING'
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+
+command, file, action, payload = sys.argv[1:]
+path = Path(file)
+mtu = "net.ipv4.tcp_mtu_probing"
+buffers = ("net.ipv4.tcp_rmem", "net.ipv4.tcp_wmem")
+keys = (mtu, *buffers)
+header = "# Managed by sing-box-manager/Xray panels: TCP tuning v1"
+
+def runtime(key):
+    result = subprocess.run(["sysctl", "-n", key], capture_output=True, text=True, timeout=5)
+    if result.returncode:
+        raise ValueError(f"无法读取内核参数 {key}")
+    value = " ".join(result.stdout.split())
+    pattern = r"[012]" if key == mtu else r"[0-9]+ [0-9]+ [0-9]+"
+    if not re.fullmatch(pattern, value):
+        raise ValueError(f"内核参数格式不支持 {key}")
+    return value
+
+def render(record):
+    lines = [header, "# " + json.dumps(record, sort_keys=True)]
+    lines += [f"{key} = {record['after'][key]}" for key in keys if key in record["after"]]
+    return "\n".join(lines) + "\n"
+
+def read_owned():
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 4096:
+        raise ValueError("没有可用的 TCP 调优恢复记录")
+    original = path.read_text(encoding="utf-8")
+    try:
+        record = json.loads(original.splitlines()[1][2:])
+        before, after = record["before"], record["after"]
+        if not before or before.keys() != after.keys() or set(before) - set(keys):
+            raise ValueError()
+        for values in (before, after):
+            for key, value in values.items():
+                pattern = r"[012]" if key == mtu else r"[0-9]+ [0-9]+ [0-9]+"
+                if not re.fullmatch(pattern, value):
+                    raise ValueError()
+        if original != render(record):
+            raise ValueError()
+        return record
+    except (ValueError, IndexError, KeyError, TypeError, AttributeError) as error:
+        raise ValueError("TCP 调优文件不属于面板或已被修改") from error
+
+def plan(cap):
+    if action == "restore":
+        record = read_owned()
+        before, after = record["before"], record["after"]
+        current = {key: runtime(key) for key in before}
+        for key, value in current.items():
+            if value not in (before[key], after[key]):
+                raise ValueError(f"{key} 已被外部修改，请先核对当前设置")
+        return {"current": current, "desired": before, "record": record}
+    if path.exists() or path.is_symlink():
+        raise ValueError("已有 TCP 调优文件，请先恢复或检查已有配置")
+    before = {mtu: runtime(mtu)}
+    after = {mtu: str(max(1, int(before[mtu])))}
+    if cap:
+        for key in buffers:
+            before[key] = runtime(key)
+            low, default, high = map(int, before[key].split())
+            after[key] = f"{low} {default} {max(high, default, cap * 1048576)}"
+    after = {key: value for key, value in after.items() if value != before[key]}
+    before = {key: before[key] for key in after}
+    return {"current": before, "desired": after, "record": {"before": before, "after": after}}
+
+def publish(record):
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent) as staged:
+        staged.write(render(record))
+        staged.flush()
+        os.fsync(staged.fileno())
+        os.link(staged.name, path)
+
+def remove(record):
+    if read_owned() != record:
+        raise ValueError("TCP 调优文件在操作期间变更")
+    path.unlink()
+
+def write(key, value):
+    result = subprocess.run(["sysctl", "-w", f"{key}={value}"], capture_output=True, timeout=5)
+    if result.returncode or runtime(key) != value:
+        raise OSError(f"写入或读回校验失败 {key}")
+
+def interrupted(*_):
+    raise InterruptedError("收到中断信号")
+
+def apply(approved, cap):
+    if path.parent.is_symlink():
+        raise ValueError("sysctl 配置目录不能是符号链接")
+    lock = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if plan(cap) != approved:
+            raise ValueError("设置在确认期间已变化，请重新打开菜单")
+        current, desired, record = approved["current"], approved["desired"], approved["record"]
+        applied = []
+        recorded = False
+        try:
+            if action == "apply":
+                publish(record)
+                recorded = True
+            for key, value in desired.items():
+                if current[key] == value:
+                    continue
+                # A failed sysctl may have written the value before returning.
+                applied.append(key)
+                write(key, value)
+            if action == "restore":
+                remove(record)
+        except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt):
+            rollback_ok = True
+            for key in reversed(applied):
+                try:
+                    if runtime(key) != current[key]:
+                        write(key, current[key])
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    rollback_ok = False
+            if recorded and rollback_ok:
+                remove(record)
+            if not rollback_ok:
+                print(f"[提示] 部分运行值未能恢复。恢复记录仍保留在 {path}。", file=sys.stderr)
+            raise
+    finally:
+        os.close(lock)
+    print("[信息] 已应用整机 TCP 调优。" if action == "apply" else "[信息] 已恢复调优前的 TCP 参数。")
+
+try:
+    if action not in ("apply", "restore"):
+        raise ValueError("未知的 TCP 调优操作")
+    if command == "plan":
+        cap = int(payload)
+        if not 0 <= cap <= 32:
+            raise ValueError("缓冲区上限须为 0 至 32 MiB")
+        data = plan(cap)
+        data["cap"] = cap
+        print(json.dumps(data, ensure_ascii=False))
+    elif command == "commit":
+        approved = json.loads(payload)
+        cap = approved.pop("cap")
+        signal.signal(signal.SIGTERM, interrupted)
+        signal.signal(signal.SIGHUP, interrupted)
+        apply(approved, cap)
+    else:
+        raise ValueError("未知的 TCP 调优阶段")
+except BlockingIOError:
+    sys.exit("[错误] 另一项 TCP 调优正在执行，请稍后重试。")
+except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+    sys.exit(f"[错误] TCP 调优未完成：{error}")
+PY_TCP_TUNING
+}
+
+show_tcp_tuning_status() {
+    local file=$1
+    show_bbr_status || return
+    sysctl net.ipv4.tcp_mtu_probing net.ipv4.tcp_rmem net.ipv4.tcp_wmem 2>/dev/null || true
+    if [[ -e $file || -L $file ]]; then info "TCP 调优配置文件：$file"; fi
+    if have ss; then ss -s || true; fi
+    if have tc; then tc qdisc show || true; fi
+}
+
+configure_tcp_tuning() {
+    local root=$1 action=$2 file="$1/etc/sysctl.d/99-box-panels-tcp.conf" cap=0 plan assignments
+    if [[ $action == apply ]]; then
+        prompt cap "TCP 自动缓冲上限（MiB，只提高现有上限，0 保持缓冲设置）" 0 || return 1
+        if [[ ! $cap =~ ^(0|[1-9][0-9]?)$ ]] || (( cap > 32 )); then
+            fail "请输入 0 至 32。"
+            return 1
+        fi
+    fi
+    plan=$(tcp_tuning_engine plan "$file" "$action" "$cap") || return 1
+    if [[ $action == apply ]] && jq -e '.desired == {}' <<<"$plan" >/dev/null; then
+        info "当前 TCP 参数已达到所选设置。"
+        return 0
+    fi
+    if [[ $action == apply ]]; then
+        assignments=$(jq -r '.desired|to_entries[]|.key + "=" + .value' <<<"$plan") || return 1
+        local -a desired=()
+        mapfile -t desired <<<"$assignments"
+        check_sysctl_persistence "$root" "$file" "${desired[@]}" || return 1
+    fi
+    info "以下整机参数同时影响 Xray 和 sing-box，格式为 参数 当前值 → 新值。"
+    jq -r '. as $p | .desired | to_entries[] | select($p.current[.key] != .value) |
+        "\(.key)  \($p.current[.key]) → \(.value)"' <<<"$plan" || return 1
+    confirm "确认保存以上整机 TCP 设置？" || return 0
+    if [[ $action == apply ]]; then check_sysctl_persistence "$root" "$file" "${desired[@]}" || return 1; fi
+    tcp_tuning_engine commit "$file" "$action" "$plan"
+}
+
+tcp_tuning_menu() {
+    local root=$1 choice
+    while true; do
+        printf '\n整机 TCP 调优\n  1. 查看 TCP 状态\n  2. 启用 MTU 黑洞探测及可选 TCP 缓冲调优\n  3. 恢复调优前的设置\n  0. 返回\n'
+        prompt choice "请选择 TCP 调优操作" 0 || return 0
+        case "$choice" in
+            1) show_tcp_tuning_status "$root/etc/sysctl.d/99-box-panels-tcp.conf" ;;
+            2) configure_tcp_tuning "$root" apply ;;
+            3) configure_tcp_tuning "$root" restore ;;
+            0) return 0 ;;
+            *) warn "请输入 0–3。" ;;
+        esac || true
+        prompt choice "按回车返回 TCP 调优" "" || return 0
+    done
 }
 
 bbr_owned_config() {
@@ -2921,11 +3140,27 @@ select_inbound_user(){
     printf -v "$destination" '%s' "$choice"
 }
 
+default_tcp_mss() (
+    set -o pipefail
+    local family=$1 route device advmss route_mtu mtu headers=40
+    [[ $family != 6 ]] || headers=60
+    route=$(ip -j "-$family" route show default 2>/dev/null | jq -er '
+      min_by(.metric // 0) | objects |
+      [.dev // "-", .advmss // .metrics[0].advmss // 0, .mtu // .metrics[0].mtu // 0] | @tsv') || return 1
+    IFS=$'\t' read -r device advmss route_mtu <<<"$route"
+    if (( advmss > 0 )); then printf '%s\n' "$advmss"; return 0; fi
+    [[ $device != - ]] || return 1
+    mtu=$(ip -j link show dev "$device" 2>/dev/null | jq -er '.[0].mtu | numbers') || return 1
+    if (( route_mtu > 0 && route_mtu < mtu )); then mtu=$route_mtu; fi
+    (( mtu > headers )) || return 1
+    printf '%s\n' "$((mtu - headers))"
+)
+
 node_wizard_locked() (
     umask 077
     local certificate="" tls_key=""
     local obfs="" obfs_choice
-    local mss="" current_mss=""
+    local mss="" current_mss="" mss_v4 mss_v6
     local decryption=none mldsa_seed="" old_mldsa="" pq_default=1 reality_target="" old_target="" keep_target=false
     local old=${1:-} protocol="" tag port=443 credential="" extra="" private_key="" public_key="" sid="" tls_name="" cert="" key="" server="" pair work index=1 count=1 old_tls="" choice file
     require_core && safe_paths || exit 1
@@ -2965,10 +3200,13 @@ node_wizard_locked() (
         if [[ -n $old ]]; then
             current_mss=$(jq -r '.streamSettings.sockopt.tcpMaxSeg | numbers | select(. > 0)' "$work/original") || exit 1
         fi
-        prompt mss "TCP MSS（字节，当前 ${current_mss:-系统默认}，留空使用系统默认）" || exit 1
+        mss_v4=$(default_tcp_mss 4) || mss_v4="未获取"
+        mss_v6=$(default_tcp_mss 6) || mss_v6="未获取"
+        info "系统默认 MSS 参考（默认路由，字节）IPv4 $mss_v4，IPv6 $mss_v6。"
+        prompt mss "TCP MSS（字节，当前 ${current_mss:-系统默认}，回车保留当前，0 恢复系统默认）" || exit 1
         if [[ -n $mss ]]; then
-            if [[ ! $mss =~ ^[0-9]{1,5}$ ]] || (( 10#$mss < 88 || 10#$mss > 32767 )); then
-                fail "TCP MSS 必须是 88 至 32767 的整数，或留空使用系统默认。"; exit 1
+            if [[ ! $mss =~ ^[0-9]{1,5}$ ]] || (( 10#$mss != 0 && (10#$mss < 88 || 10#$mss > 32767) )); then
+                fail "TCP MSS 必须是 88 至 32767 的整数，回车保留当前，输入 0 恢复系统默认。"; exit 1
             fi
             mss=$((10#$mss))
         fi
@@ -3066,9 +3304,9 @@ node_wizard_locked() (
         jq 'if .settings.users != null then .settings.users[0].email="user1" else . end' "$work/generated" >"$work/named" || exit 1
         file="$work/named"
     fi
-    if [[ $protocol != hysteria ]]; then
-        jq --arg mss "$mss" '
-          if $mss != "" then .streamSettings.sockopt.tcpMaxSeg=($mss|tonumber)
+    if [[ -n $mss ]]; then
+        jq --argjson mss "$mss" '
+          if $mss != 0 then .streamSettings.sockopt.tcpMaxSeg=$mss
           elif (.streamSettings.sockopt | type == "object" and has("tcpMaxSeg")) then
             del(.streamSettings.sockopt.tcpMaxSeg) |
             if .streamSettings.sockopt=={} then del(.streamSettings.sockopt) else . end
@@ -3385,10 +3623,10 @@ management_menu(){
 bbr_menu(){
     local choice
     while true; do
-        printf '\nBBR 设置（系统 TCP 为整机共享）\n  1. 开启系统 TCP BBR\n  2. 恢复本脚本开启前的 TCP 设置\n  3. 查看 TCP 状态\n  4. 为 Hy2 显式启用 QUIC BBR\n  5. 恢复 Hy2 QUIC 开启前设置\n  6. 查看 Hy2 QUIC 状态\n  0. 返回\n'
-        prompt choice "请选择 BBR 操作" 0 || return
-        case "$choice" in 0) return 0;; 1) enable_bbr;; 2) disable_bbr;; 3) show_bbr_status;;4) with_lock quic_bbr_change_locked enable;;5) with_lock quic_bbr_change_locked disable;;6)show_quic_bbr_status;; *) warn "无效选项。";; esac || true
-        prompt choice "按回车返回 BBR" "" || return
+        printf '\nTCP 调优与 BBR（系统 TCP 为整机共享）\n  1. 开启系统 TCP BBR\n  2. 恢复本脚本开启前的 TCP 设置\n  3. 查看 TCP 状态\n  4. 为 Hy2 显式启用 QUIC BBR\n  5. 恢复 Hy2 QUIC 开启前设置\n  6. 查看 Hy2 QUIC 状态\n  7. 整机 TCP 调优（MTU / 缓冲区）\n  0. 返回\n'
+        prompt choice "请选择网络操作" 0 || return
+        case "$choice" in 0) return 0;; 1) enable_bbr;; 2) disable_bbr;; 3) show_bbr_status;;4) with_lock quic_bbr_change_locked enable;;5) with_lock quic_bbr_change_locked disable;;6)show_quic_bbr_status;;7) tcp_tuning_menu "$XR_ROOT_PREFIX"; continue;; *) warn "无效选项。";; esac || true
+        prompt choice "按回车返回网络设置" "" || return
     done
 }
 
@@ -4163,7 +4401,7 @@ menu(){
     while true;do
       printf '\n========== Xray 管理面板 v%s ==========\n' "$XR_MANAGER_VERSION"
       show_status
-      printf '\n  1. 安装 Xray 核心\n  2. 卸载 Xray\n  3. 启动\n  4. 开机自启（开启/关闭）\n  5. 重新启动\n  6. 停止并关闭自启\n  7. 查看日志\n  8. 添加配置\n  9. 查看配置\n 10. 更新 Xray 核心\n 11. 修改配置\n 12. 删除配置\n 13. 备份、恢复、导出和诊断\n 14. 更新面板脚本\n 15. BBR 设置（TCP / Hy2 QUIC）\n 16. 恢复本脚本开启前 TCP BBR 设置\n 17. ACME 证书菜单\n 18. 入站用户管理\n 19. 出站 IP 优先级\n 20. 出站节点管理\n 21. XHTTP 上下行分离（客户端）\n  0. 退出\n'
+      printf '\n  1. 安装 Xray 核心\n  2. 卸载 Xray\n  3. 启动\n  4. 开机自启（开启/关闭）\n  5. 重新启动\n  6. 停止并关闭自启\n  7. 查看日志\n  8. 添加配置\n  9. 查看配置\n 10. 更新 Xray 核心\n 11. 修改配置\n 12. 删除配置\n 13. 备份、恢复、导出和诊断\n 14. 更新面板脚本\n 15. TCP 调优与 BBR\n 16. 恢复本脚本开启前 TCP BBR 设置\n 17. ACME 证书菜单\n 18. 入站用户管理\n 19. 出站 IP 优先级\n 20. 出站节点管理\n 21. XHTTP 上下行分离（客户端）\n  0. 退出\n'
       read -r -p "请输入选项 [0-21]: " choice || return 0
       case "$choice" in
         0)return 0;;1)install_core;;2)uninstall_result=0; uninstall_menu || uninstall_result=$?; [[ -e $WRAPPER || -f $MANAGED_MARKER ]] || return "$uninstall_result"; continue;;3)with_lock service_action start;;4)autostart_menu;continue;;5)with_lock service_action restart;;6)with_lock service_action disable;;7)logs_menu;continue;;
